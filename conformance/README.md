@@ -19,6 +19,9 @@ repository. `run.sh --table` writes `src/tables.rt` anew.
 Each case of IdnaTestV2.txt runs three times, as `to_ascii` and as `to_unicode`: with every check, with `Options::new()`, and without the checks that can be left
 out. A status of a check that is not made is then no error.
 
+No name can have U+FDFA or U+FDFB, whose mappings have spaces among Arabic letters. So the program sees that they are refused, and a test of the can has what they are
+mapped to.
+
 **Left out:**
 
 - Two cases of IdnaTestV2.txt that have a surrogate, which no `&str` can hold.
