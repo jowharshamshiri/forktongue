@@ -1,0 +1,146 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes src/tables.rt to the file OUT, made from Unicode's IdnaMappingTable.txt:
+//!
+//!     table IdnaMappingTable.txt OUT
+//!
+//! It stops at anything in the file that it does not know. Before it writes the table of three levels, it reads every code point
+//! back.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+const CODES: usize = 0x110000;
+
+/// The numbers of code points to a page and to a cell. src/lookup.rt has them too.
+const PAGE: usize = 512;
+const CELL: usize = 16;
+
+/// Values that are no step to another character: the first is the number after the last code point.
+const IGNORED_STEP: i32 = 0x110000;
+const DISALLOWED_STEP: i32 = 0x110001;
+const LONG_STEP: i32 = 0x110002;
+
+fn number(text: &str) -> usize {
+    usize::from_str_radix(text.trim(), 16).expect("a code point")
+}
+
+/// Appends a table to `out`.
+fn table(out: &mut String, note: &str, name: &str, kind: &str, values: &[String]) {
+    writeln!(out, "\n/// {note}\npub static {name}: [{kind}; {}] = [", values.len()).unwrap();
+    let mut line = String::from("   ");
+    for value in values {
+        if line.len() + value.len() + 2 > 124 {
+            writeln!(out, "{line}").unwrap();
+            line = String::from("   ");
+        }
+        write!(line, " {value},").unwrap();
+    }
+    writeln!(out, "{line}\n];").unwrap();
+}
+
+fn integers(out: &mut String, note: &str, name: &str, kind: &str, values: &[usize]) {
+    let most = match kind {
+        "u8" => 0xff,
+        "u16" => 0xffff,
+        _ => panic!("{kind}"),
+    };
+    assert!(values.iter().all(|&v| v <= most), "{name}: a number is too large");
+    table(out, note, name, kind, &values.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+}
+
+/// The blocks of `values`, each kept once, and which one stands at each place.
+fn shared(values: &[usize], block: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut seen: BTreeMap<&[usize], usize> = BTreeMap::new();
+    let (mut places, mut kept) = (Vec::new(), Vec::new());
+    for part in values.chunks(block) {
+        let next = seen.len();
+        let place = *seen.entry(part).or_insert(next);
+        if place == next {
+            kept.extend_from_slice(part);
+        }
+        places.push(place);
+    }
+    (places, kept)
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    assert!(arguments.len() == 3, "usage: table IdnaMappingTable.txt OUT");
+    let file = std::fs::read_to_string(&arguments[1]).expect("IdnaMappingTable.txt");
+    assert!(file.lines().any(|line| line == "# Version: 18.0.0"), "the file is of another version");
+
+    // The number of each step, by its first appearance after these three.
+    let mut steps: Vec<i32> = vec![0, IGNORED_STEP, DISALLOWED_STEP];
+    let mut numbers: BTreeMap<i32, usize> = BTreeMap::new();
+    let mut chars: Vec<usize> = Vec::new();
+    let mut values = vec![usize::MAX; CODES];
+    for line in file.lines() {
+        let line = line.split('#').next().unwrap();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split(';').map(|field| field.trim()).collect();
+        let (first, last) = match fields[0].split_once("..") {
+            Some((first, last)) => (number(first), number(last)),
+            None => (number(fields[0]), number(fields[0])),
+        };
+        for code in first..=last {
+            assert!(values[code] == usize::MAX, "{code:x} is there twice");
+            values[code] = match fields[1] {
+                // The deviations are valid but for the transitional processing, which the standard deprecates.
+                "valid" | "deviation" => 0,
+                "ignored" => 1,
+                "disallowed" => 2,
+                "mapped" => {
+                    let text: Vec<usize> = fields[2].split_whitespace().map(number).collect();
+                    assert!(text.len() >= 1 && text.len() < 32 && text != [code], "{line}");
+                    let step = if text.len() == 1 {
+                        text[0] as i32 - code as i32
+                    } else {
+                        let at = chars.windows(text.len()).position(|part: &[usize]| part == text.as_slice()).unwrap_or_else(|| {
+                            chars.extend_from_slice(&text);
+                            chars.len() - text.len()
+                        });
+                        LONG_STEP + (at * 32 + text.len()) as i32
+                    };
+                    let next = steps.len();
+                    let number = *numbers.entry(step).or_insert(next);
+                    if number == next {
+                        steps.push(step);
+                    }
+                    number
+                }
+                other => panic!("the file has the status {other}"),
+            };
+        }
+    }
+    assert!(!values.contains(&usize::MAX), "a code point has no line");
+
+    let (cells, leaf) = shared(&values, CELL);
+    let (top, middle) = shared(&cells, PAGE / CELL);
+    for code in 0..CODES {
+        let cell = middle[top[code / PAGE] * (PAGE / CELL) + code / CELL % (PAGE / CELL)];
+        assert!(leaf[cell * CELL + code % CELL] == values[code], "{code:x} does not read back");
+    }
+
+    let mut out = String::from("// Copyright 2026 The forktongue contributors\n// SPDX-License-Identifier: Apache-2.0 AND Unicode-3.0\n\n\
+        //! The IDNA mapping table of UTS #46.\n//!\n//! Made from Unicode's IdnaMappingTable.txt 18.0.0, whose licence NOTICE has. \
+        conformance/table/ writes this file: do not edit it.\n\n\
+        /// The version of Unicode that the table is made from.\npub const UNICODE_VERSION: (u8, u8, u8) = (18, 0, 0);\n\n");
+    write!(out, "/// The number of the disallowed characters in `MAPPING_LEAF`.\npub const DISALLOWED: u16 = 2;\n\n\
+        /// The values of `MAPPING_STEP` that are no step to another character. One from `LONG_STEP` on is, less that, the place of a\n\
+        /// longer text in `MAPPING_CHARS`, 32 times, and its length.\npub const IGNORED_STEP: i32 = {IGNORED_STEP};\n\
+        pub const DISALLOWED_STEP: i32 = {DISALLOWED_STEP};\npub const LONG_STEP: i32 = {LONG_STEP};\n").unwrap();
+    integers(&mut out, "The number of each character's mapping, by its page.", "MAPPING_TOP", "u8", &top);
+    integers(&mut out, "The cells of its pages.", "MAPPING_MIDDLE", "u16", &middle);
+    integers(&mut out, "The values of its cells.", "MAPPING_LEAF", "u16", &leaf);
+    table(&mut out, "The step from a character to what it is mapped to, 0 if it stays, or one of the values above.", "MAPPING_STEP", "i32",
+        &steps.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+    table(&mut out, "The longer texts.", "MAPPING_CHARS", "char", &chars.iter().map(|c| format!("'\\u{{{c:x}}}'")).collect::<Vec<_>>());
+    std::fs::write(&arguments[2], out).expect("a file to write");
+    println!("{} bytes of tables", top.len() + 2 * middle.len() + 2 * leaf.len() + 4 * steps.len() + 4 * chars.len());
+}

@@ -1,0 +1,250 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Punycode (RFC 3492): any text in ASCII letters, digits and hyphens.
+//!
+//! This is the bare encoding, without `xn--` and without any check of what the text is. To make a domain name, or to show one,
+//! use `to_ascii` and `to_unicode`.
+
+use crate::error::IdnaError;
+
+/// How many characters `encode` takes at most. It bounds the time, which is quadratic.
+pub const MAX_ENCODE: usize = 1000;
+/// How many bytes `decode` takes at most, and `encode` gives. It bounds the time, which is quadratic.
+pub const MAX_DECODE: usize = 2000;
+
+const BASE: u32 = 36;
+const T_MIN: u32 = 1;
+const T_MAX: u32 = 26;
+const SKEW: u32 = 38;
+const DAMP: u32 = 700;
+const INITIAL_BIAS: u32 = 72;
+const INITIAL_N: u32 = 128;
+/// The number after the last code point.
+const END: u32 = 0x11_0000;
+
+/// The text in Punycode: `bcher-kva` for `bücher`. A text over `MAX_ENCODE` characters is `LabelTooLong`, and so is one whose
+/// Punycode is over `MAX_DECODE` bytes.
+pub fn encode(text: &str) -> Result<String, IdnaError> {
+    let mut label: Vec<char> = Vec::new();
+    for c in text.chars() {
+        label.push(c);
+    }
+    encoded(&label)
+}
+
+/// The text that `text` is the Punycode of. One over `MAX_DECODE` bytes is `LabelTooLong`, and one that is no Punycode
+/// `InvalidPunycode`.
+pub fn decode(text: &str) -> Result<String, IdnaError> {
+    let mut out = String::new();
+    for c in decoded(text.as_bytes())? {
+        out.push(c);
+    }
+    Ok(out)
+}
+
+/// RFC 3492, section 6.1.
+fn adapt(delta: u32, points: u32, is_first: bool) -> u32
+    requires { 0 < points }
+    ensures { result ≤ 400 }
+{
+    let mut delta = if is_first { delta / DAMP } else { delta / 2 };
+    delta += delta / points;
+    let mut k: u32 = 0;
+    // 455 * 35 ^ 7 exceeds 2 ^ 32, so seven rounds always bring delta to 455 or less; the count only bounds k.
+    let mut rounds: u32 = 0;
+    while delta > (BASE - T_MIN) * T_MAX / 2 && rounds < 8 {
+        delta /= BASE - T_MIN;
+        k += BASE;
+        rounds += 1;
+    }
+    if delta > (BASE - T_MIN) * T_MAX / 2 {
+        delta = (BASE - T_MIN) * T_MAX / 2;
+    }
+    k + (BASE * delta) / (delta + SKEW)
+}
+
+/// The threshold of the digit at `k`.
+fn threshold(k: u32, bias: u32) -> u32
+    requires { bias ≤ 400 }
+    ensures { (1 ≤ result) × (result ≤ 26) }
+{
+    if k <= bias + T_MIN {
+        T_MIN
+    } else if k >= bias + T_MAX {
+        T_MAX
+    } else {
+        k - bias
+    }
+}
+
+fn value_of(digit: u8) -> Option<u32>
+    ensures { (v : ℕ) → result ≡ Some v → v < 36 }
+{
+    match digit {
+        b'a'..=b'z' => Some((digit - b'a') as u32),
+        b'A'..=b'Z' => Some((digit - b'A') as u32),
+        b'0'..=b'9' => Some((digit - b'0') as u32 + 26),
+        _ => None,
+    }
+}
+
+fn digit_of(value: u32) -> char
+    requires { value < 36 }
+{
+    if value < 26 { (b'a' + value as u8) as char } else { (b'0' + (value - 26) as u8) as char }
+}
+
+/// RFC 3492, section 6.2.
+pub fn decoded(input: &[u8]) -> Result<Vec<char>, IdnaError> {
+    if input.len() > MAX_DECODE {
+        return Err(IdnaError::LabelTooLong);
+    }
+    // What stands before the last hyphen is itself.
+    let mut out: Vec<char> = Vec::new();
+    let mut plain = 0;
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'-' {
+            plain = i;
+        }
+        i += 1;
+    }
+    let mut at = 0;
+    if plain > 0 {
+        for &byte in &input[..plain] {
+            if !byte.is_ascii() {
+                return Err(IdnaError::InvalidPunycode);
+            }
+            out.push(byte as char);
+        }
+        at = plain + 1;
+    }
+    let mut n = INITIAL_N;
+    let mut place: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+    while at < input.len() {
+        let old_place = place;
+        let (delta, next) = number_at(input, at, bias)?;
+        at = next;
+        place = place.checked_add(delta).ok_or(IdnaError::InvalidPunycode)?;
+        // At most one character for each byte.
+        let points = (out.len() as u32).saturating_add(1);
+        bias = adapt(place - old_place, points, old_place == 0);
+        n = n.checked_add(place / points).ok_or(IdnaError::InvalidPunycode)?;
+        place %= points;
+        let c = char::from_u32(n).ok_or(IdnaError::InvalidPunycode)?;
+        out.push(c);
+        // Every character from its place on goes one further.
+        let mut to = out.len() - 1;
+        while to > place as usize {
+            out[to] = out[to - 1];
+            to -= 1;
+        }
+        out[to] = c;
+        place += 1;
+    }
+    Ok(out)
+}
+
+/// The number whose digits begin at `at`, and where the next one begins.
+fn number_at(input: &[u8], at: usize, bias: u32) -> Result<(u32, usize), IdnaError>
+    requires { bias ≤ 400 }
+    ensures further { (value next : ℕ) → result ≡ Ok (value, next) → at < next }
+    ensures inside { (value next : ℕ) → result ≡ Ok (value, next) → next ≤ length input.now }
+{
+    let mut number: u32 = 0;
+    let mut weight: u32 = 1;
+    let mut k = BASE;
+    let mut i = at;
+    while i < input.len() {
+        let value = value_of(input[i]).ok_or(IdnaError::InvalidPunycode)?;
+        i += 1;
+        let part = value.checked_mul(weight).ok_or(IdnaError::InvalidPunycode)?;
+        number = number.checked_add(part).ok_or(IdnaError::InvalidPunycode)?;
+        let t = threshold(k, bias);
+        if value < t {
+            return Ok((number, i));
+        }
+        weight = weight.checked_mul(BASE - t).ok_or(IdnaError::InvalidPunycode)?;
+        // Past bias + T_MAX the threshold stays T_MAX, so k need not grow further.
+        if k < bias + T_MAX {
+            k += BASE;
+        }
+    }
+    Err(IdnaError::InvalidPunycode)
+}
+
+/// Appends the digits of `delta`.
+fn push_number(out: &mut String, delta: u32, bias: u32)
+    requires { bias ≤ 400 }
+{
+    let mut rest = delta;
+    let mut k = BASE;
+    let mut t = threshold(k, bias);
+    while rest >= t {
+        out.push(digit_of(t + (rest - t) % (BASE - t)));
+        rest = (rest - t) / (BASE - t);
+        if k < bias + T_MAX {
+            k += BASE;
+        }
+        t = threshold(k, bias);
+    }
+    out.push(digit_of(rest));
+}
+
+/// RFC 3492, section 6.3. What it gives is never too long for `decoded`.
+pub fn encoded(label: &[char]) -> Result<String, IdnaError> {
+    if label.len() > MAX_ENCODE {
+        return Err(IdnaError::LabelTooLong);
+    }
+    let mut out = String::new();
+    let mut plain: u32 = 0;
+    for &c in label {
+        if c.is_ascii() {
+            out.push(c);
+            plain = plain.saturating_add(1);
+        }
+    }
+    if plain > 0 {
+        out.push('-');
+    }
+    let mut n = INITIAL_N;
+    let mut delta: u32 = 0;
+    let mut bias = INITIAL_BIAS;
+    // How many characters are written.
+    let mut written = plain;
+    while n < END {
+        // The least character that is not written.
+        let mut least = END;
+        for &c in label {
+            if c as u32 >= n && (c as u32) < least {
+                least = c as u32;
+            }
+        }
+        if least == END {
+            break;
+        }
+        // Within MAX_ENCODE characters no sum reaches 2 ^ 32.
+        let step = (least - n).checked_mul(written.saturating_add(1)).ok_or(IdnaError::LabelTooLong)?;
+        delta = delta.checked_add(step).ok_or(IdnaError::LabelTooLong)?;
+        n = least;
+        for &c in label {
+            if (c as u32) < n {
+                delta = delta.checked_add(1).ok_or(IdnaError::LabelTooLong)?;
+            } else if c as u32 == n {
+                push_number(&mut out, delta, bias);
+                let points = written.saturating_add(1);
+                bias = adapt(delta, points, written == plain);
+                delta = 0;
+                written = points;
+            }
+        }
+        delta = delta.checked_add(1).ok_or(IdnaError::LabelTooLong)?;
+        n += 1;
+    }
+    if out.len() > MAX_DECODE {
+        return Err(IdnaError::LabelTooLong);
+    }
+    Ok(out)
+}

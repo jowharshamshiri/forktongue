@@ -1,0 +1,11 @@
+schema = 1
+name = "forktongue"
+kind = "lib"
+version = "{{ project.version }}"
+toolchain = "0.3.58"
+description = "International domain names: a name in any script to the ASCII form that DNS takes and back, with the checks of UTS #46, and Punycode (RFC 3492), at Unicode 18.0.0"
+homepage = "https://github.com/jowharshamshiri/forktongue"
+license = "Apache-2.0"
+
+[dependencies]
+unicoil = "0.2.59"

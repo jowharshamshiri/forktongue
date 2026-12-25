@@ -1,0 +1,61 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Why a domain name is refused.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// What is wrong. It never holds any of the input, which may be secret or break a log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdnaError {
+    /// A character that no domain name may have, or that an `xn--` label may not have because mapping would change it.
+    DisallowedCharacter,
+    /// An ASCII character other than a letter, a digit and a hyphen.
+    NotHostCharacter,
+    /// What follows `xn--` is no Punycode, or stands for nothing or for ASCII alone.
+    InvalidPunycode,
+    /// An `xn--` label stands for text that is not in normalization form C.
+    NotNormalized,
+    /// A label begins with a combining mark.
+    LeadingMark,
+    /// A label has a hyphen where the options allow none, or an `xn--` label stands for another.
+    InvalidHyphen,
+    /// A zero width joiner or non-joiner stands where it changes nothing that a reader sees (RFC 5892, appendix A).
+    InvalidJoiner,
+    /// Right-to-left characters stand where they would make the name ambiguous to read (RFC 5893).
+    InvalidBidi,
+    /// A label is empty, or the whole name is.
+    EmptyLabel,
+    /// A label is longer than 63 bytes in ASCII, or over the limits of `punycode`.
+    LabelTooLong,
+    /// The name is longer than 253 bytes in ASCII.
+    DomainTooLong,
+}
+
+impl Display for IdnaError {
+    // It writes some text, whatever the error, so writing it into a string never fails.
+    ghost shows = { λ _. Some specs.any_text };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(text_of(*self))
+    }
+}
+
+fn text_of(error: IdnaError) -> &'static str {
+    match error {
+        IdnaError::DisallowedCharacter => "a character that no domain name may have",
+        IdnaError::NotHostCharacter => "a character that no host name may have",
+        IdnaError::InvalidPunycode => "invalid Punycode",
+        IdnaError::NotNormalized => "Punycode for text that is not normalized",
+        IdnaError::LeadingMark => "a label begins with a combining mark",
+        IdnaError::InvalidHyphen => "a hyphen in a wrong place",
+        IdnaError::InvalidJoiner => "a zero width joiner in a wrong place",
+        IdnaError::InvalidBidi => "right-to-left characters in a wrong place",
+        IdnaError::EmptyLabel => "an empty label",
+        IdnaError::LabelTooLong => "a label is too long",
+        IdnaError::DomainTooLong => "the domain name is too long",
+    }
+}
+
+impl Error for IdnaError {}

@@ -1,0 +1,287 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compares forktongue with Unicode's IdnaMappingTable.txt on every character, runs the cases of IdnaTestV2.txt and of
+//! web-platform-tests, takes each name that passes back and forth, and times the longest labels and names:
+//!
+//!     conformance DATA WPT
+//!
+//! It shares no code with table/, which makes the table.
+
+#![dialect(Rust)]
+
+use forktongue::{Hyphens, IdnaError, Options, punycode};
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+use std::time::Instant;
+use unicoil::nfc;
+
+/// What was compared, and how much of it was wrong.
+struct Count {
+    what: &'static str,
+    cases: usize,
+    wrong: usize,
+}
+
+impl Count {
+    fn new(what: &'static str) -> Count {
+        Count { what, cases: 0, wrong: 0 }
+    }
+
+    fn case(&mut self, is_right: bool, about: impl FnOnce() -> String) {
+        self.cases += 1;
+        if !is_right {
+            self.wrong += 1;
+            if self.wrong <= 5 {
+                println!("  {}: {}", self.what, about().escape_debug());
+            }
+        }
+    }
+
+    /// Prints the count, and says whether all are right.
+    fn end(self, wanted: usize) -> bool {
+        println!("{} {:>8} {}", if self.wrong == 0 { "right" } else { "wrong" }, if self.wrong == 0 { self.cases } else { self.wrong }, self.what);
+        if self.cases != wanted {
+            println!("  {} cases where there should be {wanted}", self.cases);
+        }
+        self.wrong == 0 && self.cases == wanted
+    }
+}
+
+fn lenient() -> Options {
+    Options::new().hyphens(Hyphens::Any).host_characters(false).dns_lengths(false)
+}
+
+/// Every character, after `a`, after a Hebrew letter or after a virama: one of these lets it stand whatever its direction, and
+/// a joiner too. Only U+FDFA and U+FDFB stand nowhere: they are mapped to Arabic words with spaces between, and the rules for
+/// right-to-left text refuse a space. src/tests.rt has those two.
+fn characters(file: &str) -> bool {
+    let mut count = Count::new("characters are mapped as the table says");
+    for line in file.lines() {
+        let row: Vec<&str> = line.split('#').next().unwrap().split(';').map(str::trim).collect();
+        if row.len() < 2 {
+            continue;
+        }
+        let ends: Vec<u32> = row[0].split("..").map(|code| u32::from_str_radix(code, 16).unwrap()).collect();
+        for c in (ends[0]..=*ends.last().unwrap()).filter_map(char::from_u32) {
+            let answers = ["a", "\u{5d0}", "\u{915}\u{94d}"].map(|before| {
+                let answer = lenient().to_unicode(&format!("{before}{c}"));
+                (before, answer)
+            });
+            let text: String = match row[1] {
+                "disallowed" => {
+                    count.case(answers.iter().all(|a| a.1 == Err(IdnaError::DisallowedCharacter)), || format!("{c} {:x}", c as u32));
+                    continue;
+                }
+                "valid" | "deviation" => c.to_string(),
+                "ignored" => String::new(),
+                "mapped" => row[2].split(' ').map(|code| char::from_u32(u32::from_str_radix(code, 16).unwrap()).unwrap()).collect(),
+                other => panic!("a status {other}"),
+            };
+            let is_right = answers.iter().all(|a| match &a.1 {
+                Ok(name) => *name == nfc(&format!("{}{text}", a.0)),
+                Err(error) => matches!(error, IdnaError::InvalidBidi | IdnaError::InvalidJoiner),
+            });
+            let stands = answers.iter().any(|a| a.1.is_ok());
+            count.case(is_right && stands != matches!(c, '\u{fdfa}' | '\u{fdfb}'), || format!("{c} {:x}", c as u32));
+        }
+    }
+    count.end(1_112_064)
+}
+
+/// A field of IdnaTestV2.txt without its escapes, or nothing if it has a surrogate, which no `str` can.
+fn field(text: &str) -> Option<String> {
+    if text == "\"\"" {
+        return Some(String::new());
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let (digits, after) = if let Some(long) = rest[at..].strip_prefix("\\x{") {
+            long.split_once('}').unwrap()
+        } else {
+            rest[at..].strip_prefix("\\u").expect("an escape").split_at(4)
+        };
+        out.push(char::from_u32(u32::from_str_radix(digits, 16).unwrap())?);
+        rest = after;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// The statuses of a field such as `[B5, B6]`.
+fn statuses(text: &str) -> BTreeSet<&str> {
+    text.trim_matches(['[', ']']).split(',').map(str::trim).filter(|status| *status != "").collect()
+}
+
+/// IdnaTestV2.txt under `options`, for which the statuses `unchecked` are no errors.
+fn unicode_cases(file: &str, whats: [&'static str; 3], options: Options, unchecked: &[&str]) -> bool {
+    let [ascii_what, unicode_what, again_what] = whats;
+    let (mut to_ascii, mut to_unicode, mut again) = (Count::new(ascii_what), Count::new(unicode_what), Count::new(again_what));
+    let (mut surrogates, mut passing) = (0, 0);
+    for line in file.lines() {
+        let row: Vec<&str> = line.split('#').next().unwrap().split(';').map(str::trim).collect();
+        if row.len() < 7 {
+            continue;
+        }
+        let Some(source) = field(row[0]) else {
+            surrogates += 1;
+            continue;
+        };
+        let is_wrong = |status: &&str| !unchecked.contains(status);
+        let unicode = if row[1] == "" { source.clone() } else { field(row[1]).unwrap() };
+        let ascii = if row[3] == "" { unicode.clone() } else { field(row[3]).unwrap() };
+        let unicode_status = statuses(row[2]);
+        let ascii_status = if row[4] == "" { unicode_status.clone() } else { statuses(row[4]) };
+        // X4_2 is for an empty label in ToUnicode, which section 4.1 of UTS #46 does not check.
+        let fails = unicode_status.iter().filter(|s| **s != "X4_2").any(|s| is_wrong(s));
+        let shown = options.to_unicode(&source);
+        to_unicode.case(if fails { shown.is_err() } else { shown.as_ref() == Ok(&unicode) }, || format!("{source} gives {shown:?}, not {unicode} {}", row[2]));
+        let fails = ascii_status.iter().filter(|s| **s != "X4_2").any(|s| is_wrong(s));
+        let name = options.to_ascii(&source);
+        to_ascii.case(if fails { name.is_err() } else { name.as_ref() == Ok(&ascii) }, || format!("{source} gives {name:?}, not {ascii} {}", row[4]));
+        if let Ok(name) = name {
+            passing += 1;
+            let is_same = options.to_ascii(&name).as_ref() == Ok(&name)
+                && shown.as_ref().is_ok_and(|shown| options.to_ascii(shown).as_ref() == Ok(&name))
+                && options.to_unicode(&name) == shown;
+            again.case(is_same, || format!("{name} does not come back"));
+        }
+    }
+    assert!(surrogates == 2, "{surrogates} cases with a surrogate");
+    let ends = [to_ascii.end(6394), to_unicode.end(6394), again.end(passing)];
+    ends == [true; 3]
+}
+
+/// The strings and nulls of a JSON file of web-platform-tests, in order.
+fn strings(text: &str) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == 'n' {
+            assert!(chars.by_ref().take(3).collect::<String>() == "ull");
+            out.push(None);
+        }
+        if c != '"' {
+            continue;
+        }
+        // UTF-16, since a character may be two escapes.
+        let mut units: Vec<u16> = Vec::new();
+        loop {
+            match chars.next().expect("the end of a string") {
+                '"' => break,
+                '\\' => match chars.next().unwrap() {
+                    'u' => units.push(u16::from_str_radix(&chars.by_ref().take(4).collect::<String>(), 16).unwrap()),
+                    c @ ('"' | '\\' | '/') => units.push(c as u16),
+                    other => panic!("an escape {other}"),
+                },
+                c => units.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+            }
+        }
+        out.push(Some(String::from_utf16(&units).expect("a string without lone surrogates")));
+    }
+    out
+}
+
+/// The cases of a file of web-platform-tests whose input is not ASCII, as the URL Standard's domain parser gives them.
+fn web_cases(what: &'static str, text: &str, wanted: usize) -> bool {
+    let mut count = Count::new(what);
+    let strings = strings(text);
+    let mut input = None;
+    for i in 0..strings.len() - 1 {
+        match strings[i].as_deref() {
+            Some("input") => input = strings[i + 1].clone(),
+            Some("output") => {
+                let given = input.take().expect("an input before its output");
+                // The standard only lowercases a domain that is ASCII already.
+                if given.is_ascii() {
+                    continue;
+                }
+                let answer = lenient().to_ascii(&given).ok()
+                    .filter(|name| name != "" && !name.contains(|c: char| c <= ' ' || c == '\u{7f}' || "#%/:<>?@[\\]^|".contains(c)));
+                count.case(answer == strings[i + 1], || format!("{given} gives {answer:?}"));
+            }
+            _ => {}
+        }
+    }
+    count.end(wanted)
+}
+
+fn timed(what: &str, work: impl Fn() -> bool) {
+    let mut best = f64::MAX;
+    for _ in 0..3 {
+        let start = Instant::now();
+        assert!(work(), "{what}");
+        best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!("{best:>10.3} ms  {what}");
+}
+
+/// The longest labels and names. In a text that descends, every character is another and decoding puts each before all others.
+fn times() {
+    let most = punycode::MAX_ENCODE as u32;
+    // As many characters as 2,000 bytes have room for.
+    let longest = |place: fn(u32, u32) -> u32| (1..=most).rev().find_map(|count| {
+        let text: String = (0..count).map(|i| char::from_u32(0x4e00 + place(i, count)).unwrap()).collect();
+        punycode::encode(&text).is_ok().then_some(text)
+    }).expect("a text that has room");
+    let descending: String = longest(|i, count| count - 1 - i);
+    let scattered: String = longest(|i, count| i * 619 % count);
+    for (name, text) in [("descending", &descending), ("scattered", &scattered)] {
+        let encoded = punycode::encode(text).unwrap();
+        println!("the Punycode of {} {name} characters has {} bytes", text.chars().count(), encoded.len());
+        timed("encode", || punycode::encode(text).is_ok());
+        timed("decode", || punycode::decode(&encoded).is_ok());
+        timed("to_ascii, a label of them", || lenient().to_ascii(text).is_ok());
+        timed("to_ascii, a label of their Punycode", || lenient().to_ascii(&format!("xn--{encoded}")).is_ok());
+    }
+    let apart: String = (0..most).map(|i| char::from_u32(0x4e00 + i * 7919 % 20000).unwrap()).collect();
+    timed("encode, 1,000 characters far apart, which is refused", || punycode::encode(&apart).is_err());
+    let same = "a".repeat(punycode::MAX_DECODE);
+    timed("decode, 2,000 bytes for one character 2,000 times", || punycode::decode(&same).is_ok());
+    let many = |label: &str| {
+        let mut name = String::new();
+        while name.len() + label.len() < 1_000_000 {
+            name.push_str(label);
+            name.push('.');
+        }
+        name.pop();
+        name
+    };
+    for (what, label) in [("labels of the descending characters", descending.clone()), ("labels of the scattered ones", scattered.clone()),
+        ("their Punycode", format!("xn--{}", punycode::encode(&scattered).unwrap())), ("labels `ü`", String::from("ü")), ("labels `a`", String::from("a"))]
+    {
+        let name = many(&label);
+        timed(&format!("to_ascii, 1 MB of {what}"), || lenient().to_ascii(&name).is_ok());
+    }
+    let ascii = "a".repeat(1_000_000);
+    timed("to_ascii, one label of 1 MB in ASCII", || lenient().to_ascii(&ascii).is_ok());
+    let marks = format!("a{}", "\u{301}\u{323}".repeat(250_000));
+    timed("to_ascii, 1 MB of marks, which is refused", || lenient().to_ascii(&marks).is_err());
+    let name = many(&scattered);
+    timed("to_ascii with DNS's lengths, 1 MB, which is refused", || forktongue::to_ascii(&name).is_err());
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().collect();
+    assert!(arguments.len() == 3, "usage: conformance DATA WPT");
+    let read = |folder: &str, file: &str| std::fs::read_to_string(format!("{folder}/{file}")).expect(file);
+    let cases = read(&arguments[1], "IdnaTestV2.txt");
+    let standard = Options::new().hyphens(Hyphens::Standard);
+    let ends = [
+        characters(&read(&arguments[1], "IdnaMappingTable.txt")),
+        unicode_cases(&cases, ["to_ascii with every check", "to_unicode with every check", "names come back, with every check"], standard, &[]),
+        unicode_cases(&cases, ["to_ascii for a host", "to_unicode for a host", "names come back, for a host"], Options::new(), &["V2"]),
+        unicode_cases(&cases, ["to_ascii without the checks that can be left out", "to_unicode without them", "names come back, without them"],
+            lenient(), &["V2", "V3", "U1", "A4_1", "A4_2"]),
+        web_cases("toascii.json", &read(&arguments[2], "toascii.json"), 63),
+        web_cases("IdnaTestV2-removed.json", &read(&arguments[2], "IdnaTestV2-removed.json"), 20),
+    ];
+    if ends != [true; 6] {
+        return ExitCode::FAILURE;
+    }
+    println!("all are right");
+    times();
+    ExitCode::SUCCESS
+}

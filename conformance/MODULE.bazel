@@ -1,0 +1,17 @@
+# Copyright 2026 The forktongue contributors
+# SPDX-License-Identifier: Apache-2.0
+
+module(
+    name = "conformance",
+)
+
+# tools/bazel.sh says where the toolchain's Rattle is.
+bazel_dep(name = "rattle", version = "0.3.58")
+
+bazel_dep(name = "can.forktongue", repo_name = "forktongue")
+local_path_override(
+    module_name = "can.forktongue",
+    path = "..",
+)
+
+bazel_dep(name = "can.unicoil", version = "0.2.59", repo_name = "unicoil")

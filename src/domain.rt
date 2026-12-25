@@ -1,0 +1,200 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole domain names: the processing of UTS #46, section 4, with its operations ToASCII and ToUnicode.
+
+use crate::error::IdnaError;
+use crate::label::{check, directions_are_allowed, is_ascii, is_encoded, is_right_to_left};
+use crate::lookup::{Mapping, check_versions, mapping};
+use crate::punycode::{MAX_ENCODE, decoded, encoded};
+use unicoil::{is_nfc, nfc};
+
+/// The most bytes of a label in DNS.
+const MAX_LABEL: usize = 63;
+/// The most bytes of a name in DNS, without a final dot.
+const MAX_DOMAIN: usize = 253;
+
+/// What a label in Punycode begins with.
+const PREFIX: &str = "xn--";
+
+/// Where a label may have hyphens. None of these lets an `xn--` label stand for one that begins with `xn--` itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hyphens {
+    /// Anywhere.
+    Any,
+    /// Not first and not last.
+    NotAtEnds,
+    /// Not first, not last, and not both third and fourth, which is where `xn--` has them: UTS #46's CheckHyphens.
+    Standard,
+}
+
+/// Which names are accepted. The checks that UTS #46 lets a program leave out are here, but for those of joiners and of
+/// right-to-left text, which are always made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    hyphens: Hyphens,
+    host_characters: bool,
+    dns_lengths: bool,
+}
+
+impl Options {
+    /// For a program that looks up a host: `Hyphens::NotAtEnds`, host characters only, and DNS's lengths.
+    pub fn new() -> Options {
+        Options { hyphens: Hyphens::NotAtEnds, host_characters: true, dns_lengths: true }
+    }
+
+    /// Where a label may have hyphens.
+    pub fn hyphens(self, rule: Hyphens) -> Options {
+        Options { hyphens: rule, host_characters: self.host_characters, dns_lengths: self.dns_lengths }
+    }
+
+    /// Whether only letters, digits and hyphens are accepted of ASCII: UTS #46's UseSTD3ASCIIRules. Without it, a name may have
+    /// spaces, slashes and control characters too.
+    pub fn host_characters(self, only: bool) -> Options {
+        Options { hyphens: self.hyphens, host_characters: only, dns_lengths: self.dns_lengths }
+    }
+
+    /// Whether `to_ascii` accepts only labels of 1 to 63 bytes and names up to 253: UTS #46's VerifyDnsLength.
+    pub fn dns_lengths(self, check: bool) -> Options {
+        Options { hyphens: self.hyphens, host_characters: self.host_characters, dns_lengths: check }
+    }
+
+    /// The name in ASCII, as DNS takes it.
+    pub fn to_ascii(&self, domain: &str) -> Result<String, IdnaError> {
+        let labels = processed(domain, self, self.dns_lengths)?;
+        let mut out = String::new();
+        let mut is_first = true;
+        for label in &labels {
+            if !is_first {
+                out.push('.');
+            }
+            is_first = false;
+            if is_ascii(label) {
+                push(&mut out, label);
+                continue;
+            }
+            let text = encoded(label)?;
+            if self.dns_lengths && text.len() > MAX_LABEL - PREFIX.len() {
+                return Err(IdnaError::LabelTooLong);
+            }
+            out.push_str(PREFIX);
+            out.push_str(&text);
+        }
+        if self.dns_lengths && out.len() > MAX_DOMAIN {
+            return Err(IdnaError::DomainTooLong);
+        }
+        Ok(out)
+    }
+
+    /// The name in Unicode, to show to a person. DNS's lengths are not checked.
+    pub fn to_unicode(&self, domain: &str) -> Result<String, IdnaError> {
+        let labels = processed(domain, self, false)?;
+        let mut out = String::new();
+        let mut is_first = true;
+        for label in &labels {
+            if !is_first {
+                out.push('.');
+            }
+            is_first = false;
+            push(&mut out, label);
+        }
+        Ok(out)
+    }
+}
+
+/// The name in ASCII, as DNS takes it, with `Options::new()`.
+pub fn to_ascii(domain: &str) -> Result<String, IdnaError> {
+    Options::new().to_ascii(domain)
+}
+
+/// The name in Unicode, to show to a person, with `Options::new()`.
+pub fn to_unicode(domain: &str) -> Result<String, IdnaError> {
+    Options::new().to_unicode(domain)
+}
+
+fn push(out: &mut String, label: &[char]) {
+    for &c in label {
+        out.push(c);
+    }
+}
+
+/// The step Map. A disallowed character stays, for the check of its label to find.
+fn mapped(domain: &str) -> String {
+    let mut out = String::with_capacity(domain.len());
+    for c in domain.chars() {
+        match mapping(c) {
+            Mapping::Valid | Mapping::Disallowed => out.push(c),
+            Mapping::Ignored => {}
+            Mapping::One(other) => out.push(other),
+            Mapping::Several(text) => push(&mut out, text),
+        }
+    }
+    out
+}
+
+/// The labels of the name, each decoded if it was Punycode, after every check.
+fn processed(domain: &str, options: &Options, has_dns_lengths: bool) -> Result<Vec<Vec<char>>, IdnaError> {
+    check_versions();
+    let text = nfc(&mapped(domain));
+    let mut labels: Vec<Vec<char>> = Vec::new();
+    let mut label: Vec<char> = Vec::new();
+    for c in text.chars() {
+        if c == '.' {
+            labels.push(checked(&label, options, has_dns_lengths)?);
+            label = Vec::new();
+        } else {
+            label.push(c);
+        }
+    }
+    labels.push(checked(&label, options, has_dns_lengths)?);
+    let mut is_bidi = false;
+    for label in &labels {
+        is_bidi = is_bidi || is_right_to_left(label);
+    }
+    if is_bidi {
+        for label in &labels {
+            if !directions_are_allowed(label) {
+                return Err(IdnaError::InvalidBidi);
+            }
+        }
+    }
+    Ok(labels)
+}
+
+/// One label of the mapped and normalized name, decoded if it is Punycode.
+fn checked(label: &[char], options: &Options, has_dns_lengths: bool) -> Result<Vec<char>, IdnaError> {
+    if has_dns_lengths && label.len() == 0 {
+        return Err(IdnaError::EmptyLabel);
+    }
+    // Each character takes a byte or more in ASCII, so what is longer already is not worth decoding.
+    if has_dns_lengths && label.len() > MAX_LABEL {
+        return Err(IdnaError::LabelTooLong);
+    }
+    let text = if is_encoded(label) { decoded_label(&label[4..])? } else { label.to_vec() };
+    if text.len() > MAX_ENCODE && !is_ascii(&text) {
+        return Err(IdnaError::LabelTooLong);
+    }
+    check(&text, options.hyphens, options.host_characters)?;
+    Ok(text)
+}
+
+/// What follows `xn--`, decoded. Only text that needs Punycode may have it, and only as mapping and normalization leave it.
+fn decoded_label(rest: &[char]) -> Result<Vec<char>, IdnaError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for &c in rest {
+        if !c.is_ascii() {
+            return Err(IdnaError::InvalidPunycode);
+        }
+        bytes.push(c as u8);
+    }
+    let label = decoded(&bytes)?;
+    if is_ascii(&label) {
+        return Err(IdnaError::InvalidPunycode);
+    }
+    let mut text = String::new();
+    push(&mut text, &label);
+    if !is_nfc(&text) {
+        return Err(IdnaError::NotNormalized);
+    }
+    Ok(label)
+}

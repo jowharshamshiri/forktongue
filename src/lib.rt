@@ -1,0 +1,25 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! International domain names: a name in any script to the ASCII form that DNS takes and back, with the checks of UTS #46, and
+//! Punycode, at Unicode 18.0.0.
+//!
+//! Every function ends, does not panic and stays in bounds, on any input. That the answers are those of UTS #46 is tested, and
+//! not proved.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod domain;
+mod error;
+mod label;
+mod lookup;
+pub mod punycode;
+mod tables;
+
+pub use domain::{Hyphens, Options, to_ascii, to_unicode};
+pub use error::IdnaError;
+pub use tables::UNICODE_VERSION;
+
+#[cfg(test)]
+mod tests;

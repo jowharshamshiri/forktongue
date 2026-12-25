@@ -1,0 +1,395 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! One or more cases for each thing that the code decides. conformance/ runs Unicode's cases and compares every character.
+
+use crate::punycode::{MAX_DECODE, MAX_ENCODE, decode, encode};
+use crate::*;
+
+/// Every check that has a switch is off.
+fn lenient() -> Options {
+    Options::new().hyphens(Hyphens::Any).host_characters(false).dns_lengths(false)
+}
+
+#[partial]
+fn is_name(given: &str, ascii: &str, unicode: &str) {
+    assert!(to_ascii(given).unwrap() == ascii);
+    assert!(to_unicode(given).unwrap() == unicode);
+}
+
+/// Refused with every switch on or off.
+#[partial]
+fn is_refused(given: &str, error: IdnaError) {
+    assert!(to_ascii(given) == Err(error) && to_unicode(given) == Err(error));
+    assert!(lenient().to_ascii(given) == Err(error) && lenient().to_unicode(given) == Err(error));
+}
+
+#[partial]
+fn repeated(text: &str, count: usize) -> String {
+    let mut out = String::new();
+    for _ in 0..count {
+        out.push_str(text);
+    }
+    out
+}
+
+#[test]
+#[partial]
+fn names_go_both_ways() {
+    assert!(UNICODE_VERSION == (18, 0, 0));
+    is_name("bücher.example", "xn--bcher-kva.example", "bücher.example");
+    is_name("xn--bcher-kva.example", "xn--bcher-kva.example", "bücher.example");
+    is_name("example.com", "example.com", "example.com");
+    is_name("faß.de", "xn--fa-hia.de", "faß.de");
+}
+
+#[test]
+#[partial]
+fn names_are_mapped_and_normalized() {
+    is_name("BÜCHER.Example", "xn--bcher-kva.example", "bücher.example");
+    is_name("XN--BCHER-KVA.example", "xn--bcher-kva.example", "bücher.example");
+    // Full width, a soft hyphen that is left out, and an accent that is composed.
+    is_name("\u{ff27}o\u{ad}bu\u{308}cher", "xn--gobcher-p2a", "gobücher");
+    // One character that becomes several, and another that becomes the dot between labels.
+    is_name("\u{2121}。example", "tel.example", "tel.example");
+}
+
+#[test]
+#[partial]
+fn characters_can_be_disallowed() {
+    is_refused("a\u{fffd}b", IdnaError::DisallowedCharacter);
+    is_refused("a\u{378}", IdnaError::DisallowedCharacter);
+    is_refused("a\u{202e}b", IdnaError::DisallowedCharacter);
+}
+
+#[test]
+#[partial]
+fn punycode_has_to_be_what_encoding_gives() {
+    // No Punycode: a digit that does not end its number, a character that is no digit, one that is not ASCII, a number too large.
+    is_refused("xn--0", IdnaError::InvalidPunycode);
+    is_refused("xn--ü", IdnaError::InvalidPunycode);
+    is_refused("xn--š", IdnaError::InvalidPunycode);
+    is_refused("xn--999999999999", IdnaError::InvalidPunycode);
+    assert!(lenient().to_ascii("xn--a_-!") == Err(IdnaError::InvalidPunycode));
+    // It stands for nothing, or for ASCII alone.
+    is_refused("xn--", IdnaError::InvalidPunycode);
+    is_refused("xn--abc-", IdnaError::InvalidPunycode);
+    is_refused("xn---", IdnaError::InvalidPunycode);
+    // It stands for text that mapping, or normalization, would change: `ｗｗｗ`, a soft hyphen, and `u` with a separate accent.
+    is_refused("xn--8i7caa", IdnaError::DisallowedCharacter);
+    is_refused("xn--kba2n", IdnaError::DisallowedCharacter);
+    is_refused("xn--u-ccb", IdnaError::NotNormalized);
+    // It stands for a label that itself begins with `xn--`.
+    is_refused("xn--xn---3ra", IdnaError::InvalidHyphen);
+}
+
+#[test]
+#[partial]
+fn a_label_does_not_begin_with_a_mark() {
+    is_refused("\u{308}abc", IdnaError::LeadingMark);
+    is_refused("a.xn--a-bcb", IdnaError::LeadingMark);
+}
+
+#[test]
+#[partial]
+fn hyphens_follow_the_rule() {
+    let standard = Options::new().hyphens(Hyphens::Standard);
+    let any = Options::new().hyphens(Hyphens::Any);
+    for name in ["-ab.example", "ab-.example", "-", "-ü", "ü-", "xn----eha"] {
+        assert!(to_ascii(name) == Err(IdnaError::InvalidHyphen) && standard.to_ascii(name) == Err(IdnaError::InvalidHyphen));
+        assert!(any.to_ascii(name).is_ok());
+    }
+    for name in ["r3---sn-example.example", "ab--ü"] {
+        assert!(to_ascii(name).is_ok() && any.to_ascii(name).is_ok());
+        assert!(standard.to_ascii(name) == Err(IdnaError::InvalidHyphen));
+    }
+    // Only one of the two places.
+    for name in ["ab-c", "abc-d", "a-b", "a--b"] {
+        assert!(standard.to_ascii(name).is_ok());
+    }
+    assert!(standard.to_ascii("bücher").unwrap() == "xn--bcher-kva");
+}
+
+#[test]
+#[partial]
+fn a_host_has_letters_digits_and_hyphens() {
+    let more = Options::new().host_characters(false);
+    for name in ["_dmarc.example", "a b", "example.com:80", "a/b", "xn--_-eha", "a\u{a0}b", "\u{ff3f}a", "a\u{7f}", "a%"] {
+        assert!(to_ascii(name) == Err(IdnaError::NotHostCharacter) && to_unicode(name) == Err(IdnaError::NotHostCharacter));
+        assert!(more.to_ascii(name).is_ok());
+    }
+    assert!(more.to_ascii("a\u{a0}b").unwrap() == "a b");
+    assert!(to_ascii("Az-09").unwrap() == "az-09");
+}
+
+#[test]
+#[partial]
+fn addresses_and_ports_are_not_known() {
+    // An IPv4 address is a name like another, and an IPv6 address is none.
+    assert!(to_ascii("127.0.0.1").unwrap() == "127.0.0.1");
+    assert!(to_ascii("１２７。0。0。1").unwrap() == "127.0.0.1");
+    assert!(to_ascii("::1") == Err(IdnaError::NotHostCharacter) && to_ascii("[::1]") == Err(IdnaError::NotHostCharacter));
+    assert!(to_ascii("example.com:443") == Err(IdnaError::NotHostCharacter));
+    assert!(to_ascii("example.com.") == Err(IdnaError::EmptyLabel));
+    assert!(to_unicode("example.com.").unwrap() == "example.com.");
+}
+
+#[test]
+#[partial]
+fn dns_has_lengths() {
+    let free = Options::new().dns_lengths(false);
+    for name in ["", ".", "a..b", ".a", "a.", "\u{ad}"] {
+        assert!(to_ascii(name) == Err(IdnaError::EmptyLabel));
+        assert!(free.to_ascii(name).is_ok() && to_unicode(name).is_ok());
+    }
+    // 63 bytes and 64, in ASCII and in Punycode: `a…aü` of 55 and 56 characters.
+    let longest = repeated("a", 63);
+    let longer = repeated("a", 64);
+    assert!(to_ascii(&longest).unwrap() == longest && to_ascii(&longer) == Err(IdnaError::LabelTooLong));
+    assert!(free.to_ascii(&longer).unwrap() == longer && to_unicode(&longer).unwrap() == longer);
+    let mut encoded = repeated("a", 55);
+    encoded.push('ü');
+    assert!(to_ascii(&encoded).unwrap().len() == 63);
+    encoded.insert(0, 'a');
+    assert!(to_ascii(&encoded) == Err(IdnaError::LabelTooLong) && free.to_ascii(&encoded).unwrap().len() == 64);
+    // 253 bytes and 254.
+    let mut name = repeated("abcdefg.", 31);
+    name.push_str("abcde");
+    assert!(name.len() == 253 && to_ascii(&name).unwrap() == name);
+    name.push('f');
+    assert!(to_ascii(&name) == Err(IdnaError::DomainTooLong) && free.to_ascii(&name).unwrap() == name);
+    assert!(to_unicode(&name).unwrap() == name);
+}
+
+#[test]
+#[partial]
+fn a_label_has_a_limit_without_those_of_dns() {
+    let most = repeated("ü", MAX_ENCODE);
+    let mut more = most.clone();
+    more.push('ü');
+    let ascii = lenient().to_ascii(&most).unwrap();
+    assert!(lenient().to_unicode(&ascii).unwrap() == most && encode(&most).is_ok());
+    is_too_long(&more);
+    assert!(encode(&more) == Err(IdnaError::LabelTooLong));
+    // 1,000 characters far apart take more bytes than can be decoded, so neither function gives a name that it would refuse.
+    let mut apart = String::new();
+    for i in 0..MAX_ENCODE as u32 {
+        apart.push(char::from_u32(0x4e00 + i * 7919 % 20000).unwrap());
+    }
+    assert!(encode(&apart) == Err(IdnaError::LabelTooLong) && lenient().to_ascii(&apart) == Err(IdnaError::LabelTooLong));
+    // Of ASCII there may be more.
+    let plain = repeated("a", MAX_DECODE + 100);
+    assert!(lenient().to_ascii(&plain).unwrap() == plain);
+    // Punycode of 2,000 bytes is read, and one of 2,001 is not. The first stands for more characters than can be encoded.
+    let mut long = repeated("a", MAX_DECODE - 4);
+    long.push_str("-tda");
+    assert!(long.len() == MAX_DECODE && decode(&long) != Err(IdnaError::LabelTooLong));
+    let mut label = String::from("xn--");
+    label.push_str(&long);
+    is_too_long(&label);
+    long.insert(0, 'a');
+    assert!(decode(&long) == Err(IdnaError::LabelTooLong));
+}
+
+#[partial]
+fn is_too_long(name: &str) {
+    assert!(lenient().to_ascii(name) == Err(IdnaError::LabelTooLong) && lenient().to_unicode(name) == Err(IdnaError::LabelTooLong));
+}
+
+#[test]
+#[partial]
+fn joiners_stand_where_they_change_the_text() {
+    // After a virama: ka, virama, joiner, ssa in Devanagari.
+    assert!(to_ascii("\u{915}\u{94d}\u{200c}\u{937}").unwrap() == "xn--11b2ezcs70k");
+    assert!(to_ascii("\u{915}\u{94d}\u{200d}\u{937}").unwrap() == "xn--11b2ezcw70k");
+    // A non-joiner between two letters that join, also with marks around it.
+    assert!(to_ascii("\u{628}\u{200c}\u{628}").unwrap() == "xn--ngba799q");
+    assert!(to_ascii("\u{628}\u{64e}\u{200c}\u{64e}\u{628}").is_ok());
+    // A joiner between them, and a non-joiner where one side does not join: alef joins only to the letter before it.
+    is_refused("\u{628}\u{200d}\u{628}", IdnaError::InvalidJoiner);
+    is_refused("\u{627}\u{200c}\u{628}", IdnaError::InvalidJoiner);
+    assert!(to_ascii("\u{628}\u{200c}\u{627}").is_ok());
+    is_refused("a\u{200c}b", IdnaError::InvalidJoiner);
+    is_refused("a\u{200d}b", IdnaError::InvalidJoiner);
+    is_refused("\u{628}\u{200c}", IdnaError::InvalidJoiner);
+    is_refused("\u{200c}\u{628}", IdnaError::InvalidJoiner);
+    is_refused("\u{628}\u{200c}a", IdnaError::InvalidJoiner);
+    is_refused("xn--ab-j1t", IdnaError::InvalidJoiner);
+}
+
+#[test]
+#[partial]
+fn directions_do_not_mix() {
+    // Hebrew letters, and a digit after one.
+    assert!(to_ascii("\u{5d0}\u{5d1}").unwrap() == "xn--4dbc" && to_ascii("\u{5d0}1").unwrap() == "xn--1-zhc");
+    // An Arabic letter with Arabic digits, and with a mark last.
+    assert!(to_ascii("\u{627}\u{661}\u{662}").unwrap() == "xn--mgb0jd" && to_ascii("\u{627}\u{64e}").is_ok());
+    // 1: the first character. 2 and 5: what stands in a label. 3 and 6: its end. 4: both kinds of digits.
+    is_refused("1\u{5d0}", IdnaError::InvalidBidi);
+    is_refused("\u{661}\u{627}", IdnaError::InvalidBidi);
+    is_refused("\u{5d0}a", IdnaError::InvalidBidi);
+    is_refused("a\u{5d0}", IdnaError::InvalidBidi);
+    is_refused("\u{5d0}a\u{5d0}", IdnaError::InvalidBidi);
+    is_refused("a\u{5d0}b", IdnaError::InvalidBidi);
+    is_refused("\u{5d0}\u{b7}", IdnaError::InvalidBidi);
+    is_refused("a\u{b7}.\u{5d0}", IdnaError::InvalidBidi);
+    is_refused("\u{627}\u{661}1", IdnaError::InvalidBidi);
+    // The rules are for every label of a name that has such a character, and for none of another.
+    assert!(to_ascii("abc.\u{5d0}\u{5d1}").unwrap() == "abc.xn--4dbc" && to_ascii("a1.\u{5d0}").is_ok());
+    is_refused("1abc.\u{5d0}\u{5d1}", IdnaError::InvalidBidi);
+    is_refused("xn--4dbc.1abc", IdnaError::InvalidBidi);
+    assert!(to_ascii("1abc.bücher").unwrap() == "1abc.xn--bcher-kva");
+    // An empty label has no direction.
+    assert!(lenient().to_ascii("\u{5d0}.").unwrap() == "xn--4db.");
+}
+
+#[test]
+#[partial]
+fn an_error_says_what_is_wrong() {
+    assert!(IdnaError::LabelTooLong.to_string() == "a label is too long");
+    assert!(IdnaError::InvalidBidi.to_string() == "right-to-left characters in a wrong place");
+}
+
+#[test]
+#[partial]
+fn punycode_alone_checks_nothing() {
+    for (text, encoded) in [("", ""), ("a", "a-"), ("-", "--"), ("bücher", "bcher-kva"), ("Aü", "A-eha"), ("\u{10ffff}", "dn32g"),
+        ("a\u{378}", "a-qib")]
+    {
+        is_pair(text, encoded);
+    }
+    // Digits may be in capitals, which the encoding never writes.
+    assert!(decode("TDA").unwrap() == "ü");
+    // No digit, a number without an end, what is not ASCII, the number after the last character, a surrogate, a number too
+    // large, and a hyphen with nothing before it.
+    for text in ["!", "0", "ü", "ü-tda", "en32g", "ib9b", "999999999999", "-tda"] {
+        assert!(decode(text) == Err(IdnaError::InvalidPunycode));
+    }
+}
+
+#[partial]
+fn is_pair(text: &str, encoded: &str) {
+    assert!(decode(encoded).unwrap() == text);
+    assert!(encode(text).unwrap().eq_ignore_ascii_case(encoded));
+}
+
+/// The examples of RFC 3492, section 7.1. Example (I) has a digit in a capital, which marks a letter that was one.
+#[test]
+#[partial]
+fn section_7_1_has_examples() {
+    // (A)
+    is_pair(
+        "\u{644}\u{64a}\u{647}\u{645}\u{627}\u{628}\u{62a}\u{643}\u{644}\u{645}\u{648}\u{634}\u{639}\u{631}\u{628}\
+        \u{64a}\u{61f}",
+        "egbpdaj6bu4bxfgehfvwxn",
+    );
+    // (B)
+    is_pair("\u{4ed6}\u{4eec}\u{4e3a}\u{4ec0}\u{4e48}\u{4e0d}\u{8bf4}\u{4e2d}\u{6587}", "ihqwcrb4cv8a8dqg056pqjye");
+    // (C)
+    is_pair("\u{4ed6}\u{5011}\u{7232}\u{4ec0}\u{9ebd}\u{4e0d}\u{8aaa}\u{4e2d}\u{6587}", "ihqwctvzc91f659drss3x8bo0yb");
+    // (D)
+    is_pair("Pro\u{10d}prost\u{11b}nemluv\u{ed}\u{10d}esky", "Proprostnemluvesky-uyb24dma41a");
+    // (E)
+    is_pair(
+        "\u{5dc}\u{5de}\u{5d4}\u{5d4}\u{5dd}\u{5e4}\u{5e9}\u{5d5}\u{5d8}\u{5dc}\u{5d0}\u{5de}\u{5d3}\u{5d1}\u{5e8}\
+        \u{5d9}\u{5dd}\u{5e2}\u{5d1}\u{5e8}\u{5d9}\u{5ea}",
+        "4dbcagdahymbxekheh6e0a7fei0b",
+    );
+    // (F)
+    is_pair(
+        "\u{92f}\u{939}\u{932}\u{94b}\u{917}\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}\u{915}\u{94d}\u{92f}\u{94b}\
+        \u{902}\u{928}\u{939}\u{940}\u{902}\u{92c}\u{94b}\u{932}\u{938}\u{915}\u{924}\u{947}\u{939}\u{948}\u{902}",
+        "i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd",
+    );
+    // (G)
+    is_pair(
+        "\u{306a}\u{305c}\u{307f}\u{3093}\u{306a}\u{65e5}\u{672c}\u{8a9e}\u{3092}\u{8a71}\u{3057}\u{3066}\u{304f}\
+        \u{308c}\u{306a}\u{3044}\u{306e}\u{304b}",
+        "n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa",
+    );
+    // (H)
+    is_pair(
+        "\u{c138}\u{acc4}\u{c758}\u{baa8}\u{b4e0}\u{c0ac}\u{b78c}\u{b4e4}\u{c774}\u{d55c}\u{ad6d}\u{c5b4}\u{b97c}\
+        \u{c774}\u{d574}\u{d55c}\u{b2e4}\u{ba74}\u{c5bc}\u{b9c8}\u{b098}\u{c88b}\u{c744}\u{ae4c}",
+        "989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5jpsd879ccm6fea98c",
+    );
+    // (I)
+    is_pair(
+        "\u{43f}\u{43e}\u{447}\u{435}\u{43c}\u{443}\u{436}\u{435}\u{43e}\u{43d}\u{438}\u{43d}\u{435}\u{433}\u{43e}\
+        \u{432}\u{43e}\u{440}\u{44f}\u{442}\u{43f}\u{43e}\u{440}\u{443}\u{441}\u{441}\u{43a}\u{438}",
+        "b1abfaaepdrnnbgefbaDotcwatmq2g4l",
+    );
+    // (J)
+    is_pair("Porqu\u{e9}nopuedensimplementehablarenEspa\u{f1}ol", "PorqunopuedensimplementehablarenEspaol-fmd56a");
+    // (K)
+    is_pair(
+        "T\u{1ea1}isaoh\u{1ecd}kh\u{f4}ngth\u{1ec3}ch\u{1ec9}n\u{f3}iti\u{1ebf}ngVi\u{1ec7}t",
+        "TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g",
+    );
+    // (L)
+    is_pair("3\u{5e74}B\u{7d44}\u{91d1}\u{516b}\u{5148}\u{751f}", "3B-ww4c5e180e575a65lsy2b");
+    // (M)
+    is_pair("\u{5b89}\u{5ba4}\u{5948}\u{7f8e}\u{6075}-with-SUPER-MONKEYS", "-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n");
+    // (N)
+    is_pair(
+        "Hello-Another-Way-\u{305d}\u{308c}\u{305e}\u{308c}\u{306e}\u{5834}\u{6240}",
+        "Hello-Another-Way--fc4qua05auwb3674vfr0b",
+    );
+    // (O)
+    is_pair("\u{3072}\u{3068}\u{3064}\u{5c4b}\u{6839}\u{306e}\u{4e0b}2", "2-u9tlzr9756bt3uc0v");
+    // (P)
+    is_pair("Maji\u{3067}Koi\u{3059}\u{308b}5\u{79d2}\u{524d}", "MajiKoi5-783gue6qz075azm5e");
+    // (Q)
+    is_pair("\u{30d1}\u{30d5}\u{30a3}\u{30fc}de\u{30eb}\u{30f3}\u{30d0}", "de-jg4avhby1noc0d");
+    // (R)
+    is_pair("\u{305d}\u{306e}\u{30b9}\u{30d4}\u{30fc}\u{30c9}\u{3067}", "d9juau41awczczp");
+    // (S)
+    is_pair("-> $1.00 <-", "-> $1.00 <--");
+}
+
+/// No name can have these two, for the spaces among right-to-left letters, so conformance/ cannot see what they are mapped to.
+#[test]
+#[partial]
+fn two_characters_are_words_with_spaces() {
+    let words = [('\u{fdfa}', "\u{635}\u{644}\u{649} \u{627}\u{644}\u{644}\u{647} \u{639}\u{644}\u{64a}\u{647} \u{648}\u{633}\u{644}\u{645}"),
+        ('\u{fdfb}', "\u{62c}\u{644} \u{62c}\u{644}\u{627}\u{644}\u{647}")];
+    for (c, text) in words {
+        let mut found = String::new();
+        if let crate::lookup::Mapping::Several(chars) = crate::lookup::mapping(c) {
+            for &c in chars {
+                found.push(c);
+            }
+        }
+        assert!(found == text && lenient().to_ascii(text) == Err(IdnaError::InvalidBidi));
+    }
+}
+
+// The functions of README.md.
+
+fn name_to_ask(typed: &str) -> Result<String, IdnaError> {
+    let name = typed.trim();
+    // A final dot says that the name is complete. `to_ascii` refuses it.
+    to_ascii(name.strip_suffix('.').unwrap_or(name))
+}
+
+fn name_to_show(name: &str) -> String {
+    to_unicode(name).unwrap_or_else(|_| String::from(name))
+}
+
+fn domain_in_url(domain: &str) -> Result<String, IdnaError> {
+    if domain.is_ascii() {
+        return Ok(domain.to_ascii_lowercase());
+    }
+    Options::new().hyphens(Hyphens::Any).host_characters(false).dns_lengths(false).to_ascii(domain)
+}
+
+#[test]
+#[partial]
+fn the_readme_has_examples() {
+    assert!(name_to_ask(" Bücher.example.\n").unwrap() == "xn--bcher-kva.example");
+    assert!(name_to_ask("bücher.example").unwrap() == "xn--bcher-kva.example");
+    assert!(name_to_show("xn--bcher-kva.example") == "bücher.example" && name_to_show("xn--0.example") == "xn--0.example");
+    assert!(domain_in_url("XN--0.example").unwrap() == "xn--0.example" && domain_in_url("BÜCHER.example").unwrap() == "xn--bcher-kva.example");
+    // A Cyrillic letter that looks like a Latin one.
+    assert!(to_ascii("\u{430}pple.example").unwrap() == "xn--pple-43d.example" && to_ascii("☕.example").unwrap() == "xn--53h.example");
+}

@@ -1,0 +1,30 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`), and calls all of forktongue. Its proof
+//! fails if forktongue does not say the same of its own functions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use forktongue::{Hyphens, IdnaError, Options, UNICODE_VERSION, punycode, to_ascii, to_unicode};
+
+/// The name to ask a DNS server for, and the one to show, or why there is none.
+pub fn names(typed: &str) -> Result<(String, String), String> {
+    let name = to_ascii(typed).map_err(|error| error.to_string())?;
+    let shown = to_unicode(&name).map_err(|error| error.to_string())?;
+    Ok((name, shown))
+}
+
+pub fn with_options(typed: &str, only_hosts: bool) -> Result<bool, IdnaError> {
+    let rule = if only_hosts { Hyphens::NotAtEnds } else { Hyphens::Any };
+    let options = Options::new().hyphens(rule).host_characters(only_hosts).dns_lengths(only_hosts);
+    Ok(options.to_ascii(typed)? == options.to_unicode(typed)?)
+}
+
+pub fn alone(text: &str) -> Result<bool, IdnaError> {
+    if UNICODE_VERSION.0 < 18 || text.len() > punycode::MAX_DECODE || text.len() > punycode::MAX_ENCODE {
+        return Ok(false);
+    }
+    Ok(punycode::decode(&punycode::encode(text)?)? == text)
+}

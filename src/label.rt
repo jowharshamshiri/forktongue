@@ -1,0 +1,162 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The checks of one label: UTS #46, section 4.1, with the rules for joiners of RFC 5892 and for right-to-left text of RFC 5893.
+
+use crate::domain::Hyphens;
+use crate::error::IdnaError;
+use crate::lookup::is_valid;
+use unicoil::{BidiClass, JoiningType, bidi_class, combining_class, general_category, joining_type};
+
+const VIRAMA: u8 = 9;
+const NON_JOINER: char = '\u{200c}';
+const JOINER: char = '\u{200d}';
+
+pub fn is_ascii(label: &[char]) -> bool {
+    for &c in label {
+        if !c.is_ascii() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether it begins with `xn--`.
+pub fn is_encoded(label: &[char]) -> bool
+    ensures { result ≡ true → 4 ≤ length label.now }
+{
+    label.len() >= 4 && label[0] == 'x' && label[1] == 'n' && label[2] == '-' && label[3] == '-'
+}
+
+fn hyphens_are_allowed(label: &[char], rule: Hyphens) -> bool {
+    if is_encoded(label) {
+        return false;
+    }
+    if rule == Hyphens::Any || label.len() == 0 {
+        return true;
+    }
+    if label[0] == '-' || label[label.len() - 1] == '-' {
+        return false;
+    }
+    rule == Hyphens::NotAtEnds || label.len() < 4 || label[2] != '-' || label[3] != '-'
+}
+
+/// Whether some letter before `at` joins to the right, with only transparent characters between.
+fn joins_before(label: &[char], at: usize) -> bool
+    requires { at ≤ length label.now }
+{
+    let mut i = at;
+    while i > 0 {
+        i -= 1;
+        let kind = joining_type(label[i]);
+        if kind != JoiningType::Transparent {
+            return kind == JoiningType::LeftJoining || kind == JoiningType::DualJoining;
+        }
+    }
+    false
+}
+
+/// Whether some letter from `at` on joins to the left, with only transparent characters between.
+fn joins_after(label: &[char], at: usize) -> bool {
+    let mut i = at;
+    while i < label.len() {
+        let kind = joining_type(label[i]);
+        if kind != JoiningType::Transparent {
+            return kind == JoiningType::RightJoining || kind == JoiningType::DualJoining;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The rules of RFC 5892, appendices A.1 and A.2. A search from one of the two characters stops at the next at the latest, since
+/// neither is transparent, so the time is linear.
+fn joiners_are_allowed(label: &[char]) -> bool {
+    let mut i = 0;
+    while i < label.len() {
+        let c = label[i];
+        if c == NON_JOINER || c == JOINER {
+            let is_after_virama = i > 0 && combining_class(label[i - 1]) == VIRAMA;
+            if !is_after_virama && (c == JOINER || !joins_before(label, i) || !joins_after(label, i + 1)) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Checks a label, decoded if it was Punycode, but for its normalization, its length and its directions.
+pub fn check(label: &[char], hyphens: Hyphens, is_host: bool) -> Result<(), IdnaError> {
+    if label.len() == 0 {
+        return Ok(());
+    }
+    if !hyphens_are_allowed(label, hyphens) {
+        return Err(IdnaError::InvalidHyphen);
+    }
+    if general_category(label[0]).is_mark() {
+        return Err(IdnaError::LeadingMark);
+    }
+    for &c in label {
+        if !is_valid(c) {
+            return Err(IdnaError::DisallowedCharacter);
+        }
+        if is_host && c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' {
+            return Err(IdnaError::NotHostCharacter);
+        }
+    }
+    if !joiners_are_allowed(label) {
+        return Err(IdnaError::InvalidJoiner);
+    }
+    Ok(())
+}
+
+/// Whether it has a right-to-left character, which puts every label of its name under the rules of `directions_are_allowed`.
+pub fn is_right_to_left(label: &[char]) -> bool {
+    for &c in label {
+        if matches!(bidi_class(c), BidiClass::RightToLeft | BidiClass::ArabicLetter | BidiClass::ArabicNumber) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The six conditions of RFC 5893, section 2.
+pub fn directions_are_allowed(label: &[char]) -> bool {
+    if label.len() == 0 {
+        return true;
+    }
+    let first = bidi_class(label[0]);
+    let is_right = matches!(first, BidiClass::RightToLeft | BidiClass::ArabicLetter);
+    if !is_right && first != BidiClass::LeftToRight {
+        return false;
+    }
+    let mut has_european = false;
+    let mut has_arabic = false;
+    // The class of the last character that is no mark.
+    let mut last = first;
+    for &c in label {
+        let class = bidi_class(c);
+        let is_allowed = match class {
+            BidiClass::RightToLeft | BidiClass::ArabicLetter | BidiClass::ArabicNumber => is_right,
+            BidiClass::LeftToRight => !is_right,
+            BidiClass::EuropeanNumber | BidiClass::EuropeanSeparator | BidiClass::CommonSeparator | BidiClass::EuropeanTerminator
+                | BidiClass::OtherNeutral | BidiClass::BoundaryNeutral | BidiClass::NonspacingMark => true,
+            _ => false,
+        };
+        if !is_allowed {
+            return false;
+        }
+        has_european = has_european || class == BidiClass::EuropeanNumber;
+        has_arabic = has_arabic || class == BidiClass::ArabicNumber;
+        if class != BidiClass::NonspacingMark {
+            last = class;
+        }
+    }
+    if is_right {
+        matches!(last, BidiClass::RightToLeft | BidiClass::ArabicLetter | BidiClass::EuropeanNumber | BidiClass::ArabicNumber)
+            && !(has_european && has_arabic)
+    } else {
+        matches!(last, BidiClass::LeftToRight | BidiClass::EuropeanNumber)
+    }
+}

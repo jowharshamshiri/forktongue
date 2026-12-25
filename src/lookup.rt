@@ -1,0 +1,61 @@
+// Copyright 2026 The forktongue contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the IDNA mapping table of UTS #46 has for a character.
+
+use crate::tables;
+
+pub enum Mapping {
+    /// It stays.
+    Valid,
+    /// It is left out.
+    Ignored,
+    Disallowed,
+    One(char),
+    Several(&'static [char]),
+}
+
+/// The number of its mapping: 512 characters to a page of the table, 16 to a cell.
+fn number(c: char) -> usize {
+    let code = c as u32 as usize;
+    let page = tables::MAPPING_TOP.get(code / 512).copied().unwrap_or(0) as usize;
+    let cell = tables::MAPPING_MIDDLE.get(page * 32 + code / 16 % 32).copied().unwrap_or(0) as usize;
+    tables::MAPPING_LEAF.get(cell * 16 + code % 16).copied().unwrap_or(tables::DISALLOWED) as usize
+}
+
+pub fn mapping(c: char) -> Mapping {
+    let step = tables::MAPPING_STEP.get(number(c)).copied().unwrap_or(tables::DISALLOWED_STEP);
+    if step == 0 {
+        return Mapping::Valid;
+    }
+    if step == tables::IGNORED_STEP {
+        return Mapping::Ignored;
+    }
+    if step < tables::DISALLOWED_STEP {
+        return match (c as u32).checked_add_signed(step).and_then(char::from_u32) {
+            Some(other) => Mapping::One(other),
+            None => Mapping::Disallowed,
+        };
+    }
+    if step >= tables::LONG_STEP {
+        // The place among the characters, 32 times, and the length.
+        let entry = (step - tables::LONG_STEP) as usize;
+        let at = entry / 32;
+        if let Some(text) = tables::MAPPING_CHARS.get(at..at + entry % 32) {
+            return Mapping::Several(text);
+        }
+    }
+    Mapping::Disallowed
+}
+
+pub fn is_valid(c: char) -> bool {
+    matches!(mapping(c), Mapping::Valid)
+}
+
+/// The mapping table and unicoil's properties have to be of one version of Unicode, or a character that only one of them knows
+/// would be checked wrongly. The crate is total, so its proof shows that this does not fail, and a build with another unicoil
+/// has none.
+pub fn check_versions() {
+    let (own, other) = (tables::UNICODE_VERSION, unicoil::UNICODE_VERSION);
+    assert!(own.0 == other.0 && own.1 == other.1 && own.2 == other.2);
+}

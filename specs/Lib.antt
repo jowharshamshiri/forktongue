@@ -1,0 +1,8 @@
+-- Copyright 2026 The forktongue contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions may do beside giving their results, and that an error is written as some text.
+
+pub mod Allows
+pub mod Text
+pub from Text use any_text
