@@ -372,6 +372,8 @@ fn name_to_ask(typed: &str) -> Result<String, IdnaError> {
     to_ascii(name.strip_suffix('.').unwrap_or(name))
 }
 
+/// The name to show to a person: `bücher.example` for `xn--bcher-kva.example`, and `name` itself if it is not right. `name` is in
+/// ASCII, as DNS or a certificate has it. Text from elsewhere goes through `to_ascii` first, or what was refused would be shown.
 fn name_to_show(name: &str) -> String {
     to_unicode(name).unwrap_or_else(|_| String::from(name))
 }

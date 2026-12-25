@@ -13,7 +13,8 @@ fn name_to_ask(typed: &str) -> Result<String, IdnaError> {
     to_ascii(name.strip_suffix('.').unwrap_or(name))
 }
 
-/// The name to show to a person: `bücher.example` for `xn--bcher-kva.example`, and the name itself if it is not right.
+/// The name to show to a person: `bücher.example` for `xn--bcher-kva.example`, and `name` itself if it is not right. `name` is in
+/// ASCII, as DNS or a certificate has it. Text from elsewhere goes through `to_ascii` first, or what was refused would be shown.
 fn name_to_show(name: &str) -> String {
     to_unicode(name).unwrap_or_else(|_| String::from(name))
 }
@@ -138,6 +139,7 @@ After that, the standard has a URL parser refuse an empty name and characters su
 - **Nothing beside their results:** the functions allocate, and read and write no file, clock or device (`specs/Allows.antt`). A crate that proves such a limit of
   itself can call them.
 - **One version of Unicode:** forktongue's table and unicoil's are of the same one. With a unicoil of another version, the proof fails, and so does the build.
+  In a program built with proofs off, each call of `to_ascii` and `to_unicode` panics instead
 
 **Only tested:** that the answers are those of UTS #46. The repository's `conformance/` runs
 
